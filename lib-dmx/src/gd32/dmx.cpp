@@ -2665,6 +2665,7 @@ template bool Dmx::RdmTransmitDiscoveryRespondMessage<7>(const uint8_t* data, ui
 #endif // CONFIG_DMX_NO_OPTIMIZE
 #pragma GCC push_options
 #pragma GCC optimize("Os")
+
 // Configuration
 [[gnu::noinline]]
 void Dmx::SetTransmitBreakTime(uint32_t break_time) {
@@ -2730,7 +2731,7 @@ void Dmx::SetTransmitPeriodTime(uint32_t period) {
 
 [[gnu::noinline]]
 void Dmx::SetTransmitSlots(uint16_t slots) {
-    if ((slots < 2) && (slots > dmx::kChannelsMax)) {
+    if ((slots < 2) || (slots > dmx::kChannelsMax)) {
         slots = dmx::kChannelsMax;
     }
 

@@ -74,8 +74,19 @@ enum class TxRxState {
     kRdmData,
     kRdmChecksumh,
     kRdmChecksuml,
-    kRdmdisc, //
+    kRdmDiscoveryWait,     ///< No observed response activity
+    kRdmdisc,              ///< Activity detected, but segment not completed
+    kRdmDiscoveryComplete, ///< Completed segment available
+    kRdmDiscoveryClosed,   //
 };
+
+// Property                    kRdmDiscoveryComplete kRdmDiscoveryClosed
+//  Received bytes preserved            Yes                Yes
+//  Received length preserved           Yes                Yes
+//  Accumulate UART errors              Yes                No
+//  Record additional activity          Yes                No
+//  Main loop can consume final result  Not yet            Yes
+
 enum class RdmTxState { kIdle, kBreak, kMab, kData, kDirection };
 enum class PortState { kIdle, kTx, kRx };
 
@@ -95,7 +106,7 @@ struct DmxTxPacket {
 // data_pending  transmit_pending  Meaning
 //    false            false       No outstanding request
 //    true             false       Waiting for synchronisation
-//
+//    false            true        Authorised transmission waiting to start
 
 struct DmxTxData {
     DmxTxPacket dmx;
@@ -139,6 +150,16 @@ struct RxDmxData {
 enum class ActiveBuffer { kA, kB };
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
 
+namespace rdm::rx {
+constexpr uint32_t kFramingError = 1U << 0;       ///< Invalid UART stop bit
+constexpr uint32_t kNoiseError = 1U << 1;         ///< UART noise detected
+constexpr uint32_t kOverrunError = 1U << 2;       ///< Lost UART data
+constexpr uint32_t kOverflow = 1U << 3;           ///< Software buffer exhausted
+constexpr uint32_t kAmbiguousBoundary = 1U << 4;  ///< IDLE and RBNE simultaneously
+constexpr uint32_t kAdditionalActivity = 1U << 5; ///< Further activity after a completed segment
+constexpr uint32_t kIncomplete = 1U << 6;         ///< Reception window ended before segment completion
+} // namespace rdm::rx
+
 struct RxData {
     struct Dmx {
 #ifdef CONFIG_DMX_DOUBLE_INPUT_BUFFER
@@ -151,8 +172,10 @@ struct RxData {
         RxDmxData previous;
     } dmx ALIGNED;
     struct Rdm {
-        volatile uint8_t data[sizeof(struct e120::Message)] ALIGNED;
-        volatile uint32_t index;
+        volatile uint8_t data[sizeof(struct e120::Message)] ALIGNED; // What we received
+        volatile uint32_t index;                                     // How much we received and completion flag
+        volatile uint32_t errors;                                    // What went wrong during reception
+        volatile rdm::rx::Mode mode;                                 // What we expect to receive
     } rdm ALIGNED;
     volatile TxRxState state;
 } ALIGNED;
@@ -263,7 +286,86 @@ void IrqHandlerDmxRdmInput() {
     auto& dmx_data_buffer = GetWriteDmxDataBuffer(kPortIndex);
 #else
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
-    const auto kIsFlagIdleFrame = (USART_REG_VAL(kUsartPeripheral, USART_FLAG_IDLE) & BIT(USART_BIT_POS(USART_FLAG_IDLE))) == BIT(USART_BIT_POS(USART_FLAG_IDLE));
+
+    const auto kStatus = USART_REG_VAL(kUsartPeripheral, USART_FLAG_FERR);
+    const bool kIsFlagIdleFrame = (kStatus & BIT(USART_BIT_POS(USART_FLAG_IDLE))) != 0;
+    ///< Invalid UART stop bit
+    const bool kIsFlagFrameError = (kStatus & BIT(USART_BIT_POS(USART_FLAG_FERR))) != 0;
+    ///< UART detected noise
+    const bool kIsFlagNoiseError = (kStatus & BIT(USART_BIT_POS(USART_FLAG_NERR))) != 0;
+    ///< UART data was lost
+    const bool kIsFlagOverrunError = (kStatus & BIT(USART_BIT_POS(USART_FLAG_ORERR))) != 0;
+    const bool kIsFlagRxNotEmpty = (kStatus & BIT(USART_BIT_POS(USART_FLAG_RBNE))) != 0;
+
+    // Construct reception error mask.
+    uint32_t errors{0};
+
+    if (kIsFlagFrameError) {
+        errors |= dmx::rdm::rx::kFramingError;
+    }
+
+    if (kIsFlagNoiseError) {
+        errors |= dmx::rdm::rx::kNoiseError;
+    }
+
+    if (kIsFlagOverrunError) {
+        errors |= dmx::rdm::rx::kOverrunError;
+    }
+
+    if (kIsFlagIdleFrame && kIsFlagRxNotEmpty) {
+        errors |= dmx::rdm::rx::kAmbiguousBoundary; // IDLE and RBNE observed together
+    }
+
+#ifdef CONFIG_DMX_DOUBLE_INPUT_BUFFER
+#else
+    // Preserve errors before processing IDLE.
+    if (errors != 0) {
+        if (rx_buffer.state == dmx::TxRxState::kRdmDiscoveryWait) {
+            rx_buffer.state = dmx::TxRxState::kRdmdisc;
+        }
+
+        if (rx_buffer.state == dmx::TxRxState::kRdmdisc) {
+            rx_buffer.rdm.errors = rx_buffer.rdm.errors | errors;
+        }
+    }
+#endif
+
+    // Read received data and acknowledge UART flags.
+    uint8_t rx_byte{0};
+
+#ifdef GD32H7XX
+    if (kIsFlagRxNotEmpty) {
+        rx_byte = static_cast<uint8_t>(GET_BITS(USART_RDATA(kUsartPeripheral), 0U, 8U));
+    }
+
+    constexpr uint32_t kClearMask = USART_INTC_FEC | USART_INTC_NEC | USART_INTC_OREC | USART_INTC_IDLEC;
+    const auto kClearFlags = kStatus & kClearMask;
+
+    if (kClearFlags != 0) {
+        USART_INTC(kUsartPeripheral) = kClearFlags;
+    }
+#else
+    // Reading STAT followed by DATA acknowledges
+    // IDLE and reception error flags.
+    if (kIsFlagRxNotEmpty || kIsFlagIdleFrame || (errors != 0)) {
+        rx_byte = static_cast<uint8_t>(GET_BITS(USART_RDATA(kUsartPeripheral), 0U, 8U));
+    }
+#endif
+
+    // A closed discovery reception belongs to the consumer.
+    // UART flags have been acknowledged, but the result is immutable.
+    if (rx_buffer.state == dmx::TxRxState::kRdmDiscoveryClosed) {
+        return;
+    }
+
+    // Preserve a completed discovery reception.
+    if (rx_buffer.state == dmx::TxRxState::kRdmDiscoveryComplete) {
+        if (kIsFlagRxNotEmpty || (errors != 0)) {
+            rx_buffer.rdm.errors = rx_buffer.rdm.errors | errors | dmx::rdm::rx::kAdditionalActivity;
+        }
+
+        return;
+    }
 
     // Software can clear this bit by reading the USART_STAT and USART_DATA registers one by one.
     if (kIsFlagIdleFrame) {
@@ -293,14 +395,17 @@ void IrqHandlerDmxRdmInput() {
         if (rx_buffer.state == dmx::TxRxState::kDmxData) {
             rx_buffer.state = dmx::TxRxState::kIdle;
             rx_buffer.dmx.current.slots_in_packet |= dmx::kDmxSlotsCompleteFlag;
-
             return;
         }
 
         if (rx_buffer.state == dmx::TxRxState::kRdmdisc) {
-            rx_buffer.state = dmx::TxRxState::kIdle;
-            rx_buffer.rdm.index |= dmx::kRdmSlotsCompleteFlag;
+            if (rx_buffer.rdm.mode == dmx::rdm::rx::Mode::kDiscovery) {
+                rx_buffer.state = dmx::TxRxState::kRdmDiscoveryComplete;
+            } else {
+                rx_buffer.state = dmx::TxRxState::kIdle;
+            }
 
+            rx_buffer.rdm.index |= dmx::kRdmSlotsCompleteFlag;
             return;
         }
 
@@ -308,10 +413,7 @@ void IrqHandlerDmxRdmInput() {
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
     }
 
-    const auto kIsFlagFrameError = (USART_REG_VAL(kUsartPeripheral, USART_FLAG_FERR) & BIT(USART_BIT_POS(USART_FLAG_FERR))) == BIT(USART_BIT_POS(USART_FLAG_FERR));
-    /*
-     * Software can clear this bit by reading the USART_STAT and USART_DATA registers one by one.
-     */
+    // Process framing error.
     if (kIsFlagFrameError) {
         static_cast<void>(GET_BITS(USART_RDATA(kUsartPeripheral), 0U, 8U));
 
@@ -350,13 +452,25 @@ void IrqHandlerDmxRdmInput() {
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
     }
 
-    const auto kData = static_cast<uint8_t>(GET_BITS(USART_RDATA(kUsartPeripheral), 0U, 8U));
+    // Only process data when a received byte is available.
+    if (!kIsFlagRxNotEmpty) {
+        return;
+    }
+
+    const auto kData = rx_byte;
 
     switch (rx_buffer.state) {
         case dmx::TxRxState::kIdle:
+            rx_buffer.rdm.errors = 0;
             rx_buffer.state = dmx::TxRxState::kRdmdisc;
             rx_buffer.rdm.data[0] = kData;
             rx_buffer.rdm.index = 1;
+            break;
+
+        case dmx::TxRxState::kRdmDiscoveryWait:
+            rx_buffer.rdm.data[0] = kData;
+            rx_buffer.rdm.index = 1;
+            rx_buffer.state = dmx::TxRxState::kRdmdisc;
             break;
 
         case dmx::TxRxState::kDmxBreak:
@@ -372,22 +486,28 @@ void IrqHandlerDmxRdmInput() {
                     sv_rx_dmx_packets[kPortIndex].count = sv_rx_dmx_packets[kPortIndex].count + 1;
                     rx_buffer.state = dmx::TxRxState::kDmxData;
                     break;
-                case E120_SC_RDM:
+
+                case E120_SC_RDM: {
+                    rx_buffer.rdm.errors = 0;
                     rx_buffer.rdm.data[0] = E120_SC_RDM;
                     rx_buffer.rdm.index = 1;
                     rx_buffer.state = dmx::TxRxState::kRdmData;
-                    break;
+                } break;
+
                 default:
+                    [[unlikely]] {
 #ifdef CONFIG_DMX_DOUBLE_INPUT_BUFFER
-                    dmx_data_buffer.slots_in_packet = 0;
+                        dmx_data_buffer.slots_in_packet = 0;
 #else
-                    rx_buffer.dmx.current.slots_in_packet = 0;
+                        rx_buffer.dmx.current.slots_in_packet = 0;
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
-                    rx_buffer.rdm.index = 0;
-                    rx_buffer.state = dmx::TxRxState::kIdle;
+                        rx_buffer.rdm.index = 0;
+                        rx_buffer.state = dmx::TxRxState::kIdle;
+                    }
                     break;
             }
             break;
+
         case dmx::TxRxState::kDmxData: {
 #ifdef CONFIG_DMX_DOUBLE_INPUT_BUFFER
             dmx_data_buffer.slots_in_packet &= ~dmx::kDmxSlotsCompleteFlag;
@@ -423,11 +543,12 @@ void IrqHandlerDmxRdmInput() {
             index++;
             rx_buffer.rdm.index = index;
 
-            const auto* data = reinterpret_cast<volatile struct e120::Message*>(&rx_buffer.rdm.data[0]);
+            const auto* message = reinterpret_cast<volatile struct e120::Message*>(&rx_buffer.rdm.data[0]);
+            constexpr auto kMaxMessageLength = sizeof(struct e120::Message) - rdm::kMessageChecksumSize;
 
-            if ((index >= e120::kMessageLengthMin) && (index <= sizeof(struct e120::Message)) && (index == data->message_length)) {
+            if ((index >= e120::kMessageLengthMin) && (index <= kMaxMessageLength) && (index == message->message_length)) {
                 rx_buffer.state = dmx::TxRxState::kRdmChecksumh;
-            } else if (index > sizeof(struct e120::Message)) {
+            } else if (index >= kMaxMessageLength) {
                 rx_buffer.state = dmx::TxRxState::kIdle;
             }
         } break;
@@ -457,17 +578,22 @@ void IrqHandlerDmxRdmInput() {
                 rx_buffer.rdm.data[index] = kData;
                 index++;
                 rx_buffer.rdm.index = index;
+            } else [[unlikely]] {
+                rx_buffer.rdm.errors = rx_buffer.rdm.errors | dmx::rdm::rx::kOverflow;
             }
         } break;
+
         default:
+            [[unlikely]] {
 #ifdef CONFIG_DMX_DOUBLE_INPUT_BUFFER
-            dmx_data_buffer.slots_in_packet = 0;
+                dmx_data_buffer.slots_in_packet = 0;
 #else
-            rx_buffer.dmx.current.slots_in_packet = 0;
+                rx_buffer.dmx.current.slots_in_packet = 0;
 #endif // CONFIG_DMX_DOUBLE_INPUT_BUFFER
-            rx_buffer.rdm.index = 0;
-            rx_buffer.state = dmx::TxRxState::kIdle;
-            break;
+                rx_buffer.rdm.index = 0;
+                rx_buffer.state = dmx::TxRxState::kIdle;
+                break;
+            }
     }
 }
 
@@ -556,25 +682,25 @@ extern "C" {
 void USART0_IRQHandler() {
     IrqHandlerDmxRdmInput<USART0>();
 }
-#endif // DMX_USE_USART0
+#endif // defined(DMX_USE_USART0) || defined(DMX_USE_USART0_RX)
 
 #if defined(DMX_USE_USART1) || defined(DMX_USE_USART1_RX)
 void USART1_IRQHandler() {
     IrqHandlerDmxRdmInput<USART1>();
 }
-#endif // DMX_USE_USART1
+#endif // defined(DMX_USE_USART1) || defined(DMX_USE_USART1_RX)
 
 #if defined(DMX_USE_USART2) || defined(DMX_USE_USART2_RX)
 void USART2_IRQHandler() {
     IrqHandlerDmxRdmInput<USART2>();
 }
-#endif // DMX_USE_USART2
+#endif // defined(DMX_USE_USART2) || defined(DMX_USE_USART2_RX)
 
 #if defined(DMX_USE_UART3) || defined(DMX_USE_UART3_RX)
 void UART3_IRQHandler() {
     IrqHandlerDmxRdmInput<UART3>();
 }
-#endif // DMX_USE_UART3
+#endif // defined(DMX_USE_UART3) || defined(DMX_USE_UART3_RX)
 
 #if defined(DMX_USE_UART4) || defined(DMX_USE_UART4_RX)
 void UART4_IRQHandler() {
@@ -596,19 +722,19 @@ void UART4_IRQHandler() {
 void USART5_IRQHandler() {
     IrqHandlerDmxRdmInput<USART5>();
 }
-#endif // DMX_USE_USART5
+#endif // defined(DMX_USE_USART5) || defined(DMX_USE_USART5_RX)
 
 #if defined(DMX_USE_UART6) || defined(DMX_USE_UART6_RX)
 void UART6_IRQHandler() {
     IrqHandlerDmxRdmInput<UART6>();
 }
-#endif // DMX_USE_UART6
+#endif // defined(DMX_USE_UART6) || defined(DMX_USE_UART6_RX)
 
 #if defined(DMX_USE_UART7) || defined(DMX_USE_UART7_RX)
 void UART7_IRQHandler() {
     IrqHandlerDmxRdmInput<UART7>();
 }
-#endif // DMX_USE_UART7
+#endif // defined(DMX_USE_UART7) || defined(DMX_USE_UART7_RX)
 #endif // CONFIG_DMX_TRANSMIT_ONLY
 
 void TIMER1_IRQHandler() {
@@ -892,7 +1018,7 @@ void TIMER1_IRQHandler() {
         TIMER_INTF(TIMER1) = (~TIMER_INT_FLAG_CH3);
     }
 #endif // DMX_USE_UART3
-    // Clear all remaining interrupt flags (safety measure)
+       // Clear all remaining interrupt flags (safety measure)
     TIMER_INTF(TIMER1) = UINT32_MAX;
 }
 
@@ -1174,7 +1300,7 @@ void TIMER4_IRQHandler() {
         TIMER_INTF(TIMER4) = (~TIMER_INT_FLAG_CH3);
     }
 #endif // DMX_USE_UART7
-    // Clear all remaining interrupt flags (safety measure)
+       // Clear all remaining interrupt flags (safety measure)
     TIMER_INTF(TIMER4) = UINT32_MAX;
 }
 
@@ -1673,7 +1799,15 @@ void Dmx::DataEnable(uint32_t port_index) {
     }
 
     if (port_direction_[port_index] == dmx::Direction::kInput) {
-        sv_rx_buffer[port_index].state = dmx::TxRxState::kIdle;
+        auto& rx_buffer = sv_rx_buffer[port_index];
+
+        if (rx_buffer.rdm.mode == dmx::rdm::rx::Mode::kDiscovery) {
+            rx_buffer.rdm.index = 0;
+            rx_buffer.rdm.errors = 0;
+            rx_buffer.state = dmx::TxRxState::kRdmDiscoveryWait;
+        } else {
+            rx_buffer.state = dmx::TxRxState::kIdle;
+        }
 
         const auto kUart = std::to_underlying(kDirGpio[port_index].uart);
 
@@ -1782,9 +1916,25 @@ void Dmx::FullOn() {
     DMX_DEBUG_EXIT();
 }
 
+// RX state               Complete flag IsReceiveOngoing()
+//   kIdle                   No          false
+//   kIdle                   Yes         true
+//   kRdmDiscoveryWait       No          false
+//   kRdmdisc                No          true
+//   kRdmData                No          true
+//   kRdmDiscoveryComplete   Yes         true
+//   kRdmDiscoveryClosed     Any         false
 bool Dmx::IsReceiveOngoing(uint32_t port_index) {
     const auto& rx_buffer = sv_rx_buffer[port_index];
-    return (rx_buffer.state != dmx::TxRxState::kIdle) || ((rx_buffer.rdm.index & dmx::kRdmSlotsCompleteFlag) != 0U);
+    const auto kState = rx_buffer.state;
+
+    if (kState == dmx::TxRxState::kRdmDiscoveryClosed) {
+        return false;
+    }
+
+    return ((kState != dmx::TxRxState::kIdle) &&              //
+            (kState != dmx::TxRxState::kRdmDiscoveryWait)) || //
+           ((rx_buffer.rdm.index & dmx::kRdmSlotsCompleteFlag) != 0U);
 }
 
 // DMX Send
@@ -2014,9 +2164,9 @@ void Dmx::StartDmxOutput(uint32_t port_index) {
 // RDM DMA Send
 #define RDM_HANDLE_SEND_CASE(i) \
     case i:                     \
-        return RdmSendDataInternal<i>(data, length)
+        return RdmSendDataInternal<i>(data, length, mode)
 
-void Dmx::RdmTransmit(uint32_t port_index, const uint8_t* data, uint32_t length) {
+void Dmx::RdmTransmit(uint32_t port_index, const uint8_t* data, uint32_t length, dmx::rdm::rx::Mode mode) {
     switch (port_index) {
         RDM_HANDLE_SEND_CASE(0);
 #if DMX_MAX_PORTS >= 2
@@ -2047,7 +2197,7 @@ void Dmx::RdmTransmit(uint32_t port_index, const uint8_t* data, uint32_t length)
 }
 
 template <uint32_t kPortIndex>
-void Dmx::RdmSendDataInternal(const uint8_t* data, uint32_t length) {
+void Dmx::RdmSendDataInternal(const uint8_t* data, uint32_t length, dmx::rdm::rx::Mode mode) {
     static_assert(kPortIndex < dmx::config::max::kPorts);
 
     if constexpr (kDirGpio[kPortIndex].usage == dmx::port::Usage::kRxOnly) {
@@ -2055,7 +2205,7 @@ void Dmx::RdmSendDataInternal(const uint8_t* data, uint32_t length) {
     }
 
     assert(data != nullptr);
-    assert(length <= sizeof(e120::Message));
+    assert(length <= sizeof(struct e120::Message));
 
     SetPortDirection<kPortIndex, dmx::Direction::kOutput, false>();
 
@@ -2066,6 +2216,12 @@ void Dmx::RdmSendDataInternal(const uint8_t* data, uint32_t length) {
     dst_length = length;
 
     memcpy(dst_data, data, length);
+
+    auto& rx_buffer = sv_rx_buffer[kPortIndex];
+
+    rx_buffer.rdm.index = 0;
+    rx_buffer.rdm.errors = 0;
+    rx_buffer.rdm.mode = mode;
 
     StartRdmOutput(kPortIndex);
 }
@@ -2508,10 +2664,84 @@ bool Dmx::RdmTransmitDiscoveryRespondMessage(const uint8_t* data, uint32_t lengt
 }
 
 // RDM Receive
-std::span<const uint8_t> Dmx::RdmReceive(uint32_t port_index) {
+bool Dmx::RdmReceiveRelease(uint32_t port_index) {
+    assert(port_index < dmx::config::max::kPorts);
+
+    if (s_RdmTxBuffer[port_index].state != dmx::RdmTxState::kIdle) {
+        return false;
+    }
+
+    auto& rx_buffer = sv_rx_buffer[port_index];
+
+    // Prevent the UART ISR from modifying the discovery result.
+    rx_buffer.state = dmx::TxRxState::kRdmDiscoveryClosed;
+
+    __DMB();
+
+    rx_buffer.rdm.index = 0;
+    rx_buffer.rdm.errors = 0;
+    rx_buffer.rdm.mode = dmx::rdm::rx::Mode::kNormal;
+
+    __DMB();
+
+    rx_buffer.state = dmx::TxRxState::kIdle;
+
+    return true;
+}
+
+dmx::RdmReceiveResult Dmx::RdmReceive(uint32_t port_index, dmx::rdm::rx::Action action) {
     DMX_CHECK_PORT_INDEX_SPAN(port_index);
 
-    auto& rdm = sv_rx_buffer[port_index].rdm;
+    auto& rx_buffer = sv_rx_buffer[port_index];
+    auto& rdm = rx_buffer.rdm;
+
+    if (rdm.mode == dmx::rdm::rx::Mode::kDiscovery) {
+        if (action != dmx::rdm::rx::Action::kFinalize) {
+            return {};
+        }
+
+        if (sv_port_state[port_index] != dmx::PortState::kRx) {
+            return {};
+        }
+
+        const auto kState = rx_buffer.state;
+
+        if ((kState != dmx::TxRxState::kRdmDiscoveryWait) && //
+            (kState != dmx::TxRxState::kRdmdisc) &&          //
+            (kState != dmx::TxRxState::kRdmDiscoveryComplete)) {
+            return {};
+        }
+
+        // Transfer reception ownership to the consumer.
+        rx_buffer.state = dmx::TxRxState::kRdmDiscoveryClosed;
+
+        __DMB();
+
+        const auto kIndex = rdm.index;
+        const auto kLength = kIndex & ~dmx::kRdmSlotsCompleteFlag;
+        const bool kSegmentComplete = (kIndex & dmx::kRdmSlotsCompleteFlag) != 0;
+
+        auto errors = rdm.errors;
+
+        if (!kSegmentComplete && ((kLength != 0) || (errors != 0))) {
+            errors |= dmx::rdm::rx::kIncomplete;
+        }
+
+        if (kLength > sizeof(rdm.data)) [[unlikely]] {
+            return {
+                .data = {},
+                .errors = errors | dmx::rdm::rx::kOverflow,
+                .complete = true,
+            };
+        }
+
+        return {
+            .data = {const_cast<const uint8_t*>(rdm.data), kLength},
+            .errors = errors,
+            .complete = true,
+        };
+    }
+
     const auto kIndex = rdm.index;
 
     if ((kIndex & dmx::kRdmSlotsCompleteFlag) == 0) {
@@ -2546,7 +2776,11 @@ std::span<const uint8_t> Dmx::RdmReceive(uint32_t port_index) {
                     sv_total_statistics[port_index].rdm.received.good = sv_total_statistics[port_index].rdm.received.good + 1;
 #endif // CONFIG_DMX_DISABLE_STATISTICS
 
-                    return {data, kLength};
+                    return {
+                        .data = {data, kLength},
+                        .errors = rdm.errors,
+                        .complete = true,
+                    };
                 }
             }
         }
@@ -2562,21 +2796,25 @@ std::span<const uint8_t> Dmx::RdmReceive(uint32_t port_index) {
     sv_total_statistics[port_index].rdm.received.discovery_response = sv_total_statistics[port_index].rdm.received.discovery_response + 1;
 #endif // CONFIG_DMX_DISABLE_STATISTICS
 
-    return {data, kLength};
+    return {
+        .data = {data, kLength},
+        .errors = rdm.errors,
+        .complete = true,
+    };
 }
 
 // RDM Receive with timeout
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-std::span<const uint8_t> Dmx::RdmReceiveTimeOut(uint32_t port_index, uint16_t timeout_ms) {
+dmx::RdmReceiveResult Dmx::RdmReceiveTimeOut(uint32_t port_index, uint16_t timeout_ms) {
     DMX_CHECK_PORT_INDEX_SPAN(port_index);
 
     TIMER_CNT(TIMER5) = 0;
 
     do {
-        const auto kData = RdmReceive(port_index);
+        const auto kResult = RdmReceive(port_index);
 
-        if (!kData.empty()) {
-            return kData;
+        if (kResult.complete) {
+            return kResult;
         }
     } while (TIMER_CNT(TIMER5) < timeout_ms);
 
@@ -2704,8 +2942,8 @@ void Dmx::SetTransmitPeriodTime(uint32_t period) {
 
     auto package_length_micro_seconds = s_dmx_transmit.break_time + s_dmx_transmit.mab_time + (length_max * dmx::kSlotTime);
 
-    // The GD32F4xx/GD32H7XX Timer 1 has a 32-bit counter
 #if defined(GD32F4XX) || defined(GD32H7XX)
+// The GD32F4xx/GD32H7XX Timer 1 has a 32-bit counter
 #else
     if (package_length_micro_seconds > (UINT16_MAX - dmx::kSlotTime)) {
         s_dmx_transmit.break_time = std::min(dmx::transmit::kBreakTimeTypical, s_dmx_transmit.break_time);

@@ -8,6 +8,6 @@ DEFINES+=NO_HDMI_OUTPUT
 DEFINES+=DISABLE_RTC
 DEFINES+=DISABLE_FS
 
-LIBS=widget
+LIBS=board widget dmx
 
 SRCDIR=firmware

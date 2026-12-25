@@ -41,7 +41,7 @@
 #include "dmxconst.h"
 #include "dmx_internal.h"
 #include "dmx/dmx_config.h"
-#include "dmx_debug.h"
+#include "../debug.h"
 #include "e120.h"
 #include "rdmconst.h"
 #include "rdm_e120.h"
